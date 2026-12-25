@@ -593,6 +593,7 @@
                                     disabled: 'Off',
                                     skipEvents: 'Skip Events',
                                     autoSkipIntroOutro: 'Auto Skip Intro/Outro',
+                                    blockPreRollAds: 'Block Pre-Roll Ads',
                                     'trackSelectionMenu.audioTrack.audioDescription': '{{trackName}} [AD]',
                                     'trackSelectionMenu.textTrack.closedCaption': '{{trackName}} [CC]',
                                     quality: 'Quality',
@@ -4053,6 +4054,8 @@
                                             (this._subscriptions = []),
                                             (this._annotations = []),
                                             (this._stitchedElements = []),
+                                            (this._contentId = void 0),
+                                            (this._lastContentTime = void 0),
                                             (this._lastStreamTime = void 0),
                                             (this._autoSkipStorageKey = 'croptix.autoSkipIntroOutro'),
                                             (this._autoSkippedEventIds = new Set()),
@@ -4070,10 +4073,12 @@
                                         })
                                         this._subscriptions.push(a)
                                         let r = t.playheadUpdate$.subscribe((t) => {
+                                            this._lastContentTime = t.playheadData.contentTime
                                             this._handlePlayheadUpdate(t.playheadData.streamTime)
                                         })
                                         this._subscriptions.push(r)
                                         let s = t.mediaResolving$?.subscribe(() => {
+                                            this._lastContentTime = void 0
                                             this._lastStreamTime = void 0
                                             this._handleVideoModelUpdate({})
                                         })
@@ -4085,6 +4090,11 @@
                                         let t = (0, l.c)(this._currentActiveAnnotation.end, this._stitchedElements)
                                         Number.isFinite(t) && this._player.seek(t)
                                     }
+                                    reloadWithoutPreRoll() {
+                                        const main = this._stitchedElements.find((t) => t.type === l.C.MAIN)
+                                        if (!this._contentId || !main || main.start <= 0) return
+                                        this._player.load(this._contentId, this._lastContentTime ?? -1)
+                                    }
                                     dispose() {
                                         ;(this._clearAutoHideTimer(),
                                             window.removeEventListener('croptix_auto_skip_intro_outro_changed', this._autoSkipSettingsListener),
@@ -4093,14 +4103,15 @@
                                             this._isAutoHideTimerExpired$.complete())
                                     }
                                     _handleVideoModelUpdate(t) {
+                                        this._contentId = t.id
                                         this._autoSkippedEventIds.clear()
-                                        if (!t.manifest?.annotations) {
+                                        if (!t.manifest) {
                                             this._currentActiveAnnotation = void 0
                                             ;((this._annotations = []), (this._stitchedElements = []), this._updateActiveSkipEvent(void 0))
                                             return
                                         }
                                         ;((this._stitchedElements = t.manifest.stitchedElements || []),
-                                            (this._annotations = t.manifest.annotations.filter((t) => t.canSkip)),
+                                            (this._annotations = (t.manifest.annotations || []).filter((t) => t.canSkip)),
                                             this._handlePlayheadUpdate(this._lastStreamTime))
                                     }
                                     _handlePlayheadUpdate(t) {
@@ -5729,11 +5740,12 @@
                                         { skipButtonSeconds, setSkipButtonSeconds } = iSkipButtons(),
                                         { timeDisplay, setTimeDisplay } = iTimeDisplay(),
                                         {
-                                            viewModelContainer: { trackSelectionVM: g }
+                                            viewModelContainer: { trackSelectionVM: g, skipEventVM }
                                         } = im(),
                                         [v, m] = (0, h.useState)('main'),
                                         [y, _] = (0, h.useState)(localStorage.getItem('skip_events') !== 'false'),
                                         [N, j] = (0, h.useState)(localStorage.getItem('croptix.autoSkipIntroOutro') === 'true'),
+                                        [blockPreRollAds, setBlockPreRollAds] = (0, h.useState)(() => localStorage.getItem('croptix.blockPreRollAds') !== 'false'),
                                         [b, k] = (0, h.useState)([]),
                                         [C, w] = (0, h.useState)(void 0),
                                         [x, E] = (0, h.useState)([]),
@@ -5960,6 +5972,15 @@
                                                             (0, d.jsx)(iq, { label: r('autoplayNext'), checked: s ?? !1, onChange: n }),
                                                             (0, d.jsx)(iq, { label: r('skipEvents'), checked: y, onChange: L }),
                                                             (0, d.jsx)(iq, { label: r('autoSkipIntroOutro'), checked: N, onChange: O }),
+                                                            (0, d.jsx)(iq, {
+                                                                label: r('blockPreRollAds'),
+                                                                checked: blockPreRollAds,
+                                                                onChange: (t) => {
+                                                                    localStorage.setItem('croptix.blockPreRollAds', String(t))
+                                                                    setBlockPreRollAds(t)
+                                                                    if (t) skipEventVM?.reloadWithoutPreRoll()
+                                                                }
+                                                            }),
                                                             (0, d.jsx)(iq, {
                                                                 label: r('pictureInPictureButton'),
                                                                 checked: showPictureInPictureButton,
@@ -9487,16 +9508,33 @@
                                                         cache = { assetUri, tracks: new Map() }
                                                         aShakaCaptionTracks.set(shaka, cache)
                                                     }
-                                                    const key = [url, t.language, t.role, t.videoUrl?.toString?.()].join('|')
+                                                    const key = [url, t.language, t.role, t.videoUrl?.toString?.(), t.contentStart].join('|')
                                                     let entry = cache.tracks.get(key)
                                                     if (entry?.track && !shaka.getTextTracks().some((t) => t.id === entry.track.id)) {
                                                         cache.tracks.delete(key)
                                                         entry = null
                                                     }
                                                     if (!entry) {
-                                                        entry = {
-                                                            promise: shaka.addTextTrackAsync(url, t.language, 'captions', 'text/vtt', void 0, t.displayName || t.language)
+                                                        const addTrack = async () => {
+                                                            let source = url
+                                                            if (t.contentStart) {
+                                                                const response = await fetch(url)
+                                                                if (!response.ok) throw new Error(`Failed to load captions: HTTP ${response.status}`)
+                                                                const text = await response.text()
+                                                                if (aShakaCaptionTracks.get(shaka) !== cache || (assetUri && shaka.getAssetUri?.() !== assetUri)) return
+                                                                const shift = (time) => {
+                                                                    const seconds = time.split(':').reduce((total, part) => total * 60 + Number(part), 0)
+                                                                    return new Date(Math.round((seconds + t.contentStart) * 1000)).toISOString().slice(11, 23)
+                                                                }
+                                                                const vtt = text.replace(
+                                                                    /^([ \t]*)((?:\d{2,}:)?\d\d:\d\d\.\d{3})([ \t]+-->[ \t]+)((?:\d{2,}:)?\d\d:\d\d\.\d{3})/gm,
+                                                                    (_, space, start, arrow, end) => space + shift(start) + arrow + shift(end)
+                                                                )
+                                                                source = 'data:text/vtt,' + encodeURIComponent(vtt)
+                                                            }
+                                                            return shaka.addTextTrackAsync(source, t.language, 'captions', 'text/vtt', void 0, t.displayName || t.language)
                                                         }
+                                                        entry = { promise: addTrack() }
                                                         cache.tracks.set(key, entry)
                                                     }
                                                     try {
@@ -9620,8 +9658,7 @@
                                             return (
                                                 (async () => {
                                                     try {
-                                                        let d = t._player?.playerOrchestrator?.tracksOrchestrator?._currentVideoModel,
-                                                            u = await aFixSubs(o, d, i)
+                                                        let u = await aFixSubs(o)
                                                         if (a || p !== pToken.current) return
                                                         let c = document.querySelector('video')
                                                         if (!c || p !== pToken.current) return
@@ -9644,9 +9681,14 @@
                                                             y = () => {
                                                                 if (a || p !== pToken.current) return
                                                                 aRevokeObjectUrlSoon(s.current)
-                                                                s.current = URL.createObjectURL(new Blob([v], { type: 'application/javascript' }))
+                                                                const timeOffset = -(i.contentStart || 0)
+                                                                const worker = new Blob([v, `self.lastCurrentTime = ${Number(c.currentTime) + timeOffset}`], {
+                                                                    type: 'application/javascript'
+                                                                })
+                                                                s.current = URL.createObjectURL(worker)
                                                                 r.current = new SubtitlesOctopus({
                                                                     video: c,
+                                                                    timeOffset,
                                                                     subContent: u,
                                                                     workerUrl: s.current,
                                                                     wasmUrl: aOctopusBase() + 'subtitle-octopus/subtitles-octopus-worker.wasm',
@@ -9655,6 +9697,10 @@
                                                                     availableFonts: g,
                                                                     fallbackFont: aOctopusBase() + 'fonts/default.woff2',
                                                                     debug: !1,
+                                                                    onReady() {
+                                                                        this.setRate(c.playbackRate)
+                                                                        this.setIsPaused(c.paused || c.readyState < 3, c.currentTime + this.timeOffset)
+                                                                    },
                                                                     onError: (t) => {
                                                                         console.error('[CrOptix] SubtitleOctopus error:', t)
                                                                         let i = r.current
@@ -16035,15 +16081,14 @@
                                             r = this.apiServicesContainer.getPlaybackService(),
                                             s = this.appInfoProvider?.getPageInfo()?.tabId
                                         try {
+                                            const stitched =
+                                                this.featureFlags?.useStitchedElementsFromPlayAPI === true && localStorage.getItem('croptix.blockPreRollAds') === 'false'
                                             let n = await r.createPlaybackSession({
-                                                apiVersion: this.featureFlags?.useStitchedElementsFromPlayAPI === true ? 'v4' : 'v3',
+                                                apiVersion: stitched ? 'v4' : 'v3',
                                                 audioRole: i?.prefersAudioDescription ? l.lt.AUDIO_DESCRIPTION : void 0,
                                                 contentId: t,
                                                 device: a.deviceType,
-                                                locale:
-                                                    this.featureFlags?.useStitchedElementsFromPlayAPI === true || this.featureFlags?.useAnnotationsFromPlayAPI === true
-                                                        ? i?.uiLanguage
-                                                        : void 0,
+                                                locale: stitched || this.featureFlags?.useAnnotationsFromPlayAPI === true ? i?.uiLanguage : void 0,
                                                 subDevice: a.deviceSubType,
                                                 tabId: s
                                             })
@@ -16253,6 +16298,11 @@
                                                                                                 (t.role === l.lt.AUDIO_DESCRIPTION) === audioDescription
                                                                                         )
                                                                                     if (audioTrack) s.defaultAudioTrack = audioTrack
+                                                                                    if (s.type === l.C.MAIN && Number.isFinite(s.start) && s.start > 0) {
+                                                                                        for (const track of s.textTracks) {
+                                                                                            if (track.externalTextUrl) track.contentStart = s.start
+                                                                                        }
+                                                                                    }
                                                                                     r.push(s)
                                                                                 }
                                                                             }),
@@ -16560,28 +16610,24 @@
                                         if (!t || '' === t) throw new l.J('Loading empty guid', l.et.METADATA_LOAD)
                                         try {
                                             let i = await this.profileProvider.getUserProfile(),
+                                                usePlayAnnotations = this.featureFlags?.useAnnotationsFromPlayAPI === true,
                                                 a = await Promise.allSettled([
                                                     this.getAssetMetadata(t, i?.uiLanguage),
                                                     this.getPlaybackSessionAndExtractData(t, i),
                                                     this.getDrms(),
                                                     this.getWatchHistory(t, i),
-                                                    this.featureFlags?.useAnnotationsFromPlayAPI === true ? Promise.resolve([]) : this.getSkipEvents(t)
+                                                    usePlayAnnotations ? Promise.resolve([]) : this.getSkipEvents(t)
                                                 ]),
                                                 [r, s, n, o, d] = a,
                                                 u = 'fulfilled' === r.status ? r.value : void 0,
                                                 c = 'fulfilled' === s.status ? s.value : void 0,
                                                 h = 'fulfilled' === n.status ? n.value : void 0,
                                                 p = 'fulfilled' === o.status ? o.value : void 0,
-                                                f = 'fulfilled' === d.status ? d.value : [],
+                                                skipEvents = 'fulfilled' === d.status ? d.value : [],
                                                 g = {
                                                     id: t,
                                                     assetMetadata: u,
-                                                    manifest: c
-                                                        ? {
-                                                              ...c.manifest,
-                                                              ...(this.featureFlags?.useAnnotationsFromPlayAPI === true ? {} : { annotations: f })
-                                                          }
-                                                        : void 0,
+                                                    manifest: c ? { ...c.manifest } : void 0,
                                                     drms: h,
                                                     playerConfig: {},
                                                     watchHistory: p,
@@ -16618,6 +16664,18 @@
                                                 if (t) throw new l.Q(t.message, t.code, { ...t.errorDetails, partialVideoModel: g })
                                             }
                                             if (!(0, l.l)(g)) throw this._getConsolidatedVideoModelError(g, a)
+
+                                            const { annotations = [], stitchedElements = [] } = g.manifest
+                                            const contentStart = stitchedElements.find((t) => t.type === l.C.MAIN)?.start ?? 0
+                                            if (usePlayAnnotations && !annotations.some((t) => t.type !== l.ut.WARNING && t.end > t.start && t.end > contentStart))
+                                                skipEvents = await this.getSkipEvents(t)
+
+                                            if (skipEvents.length) {
+                                                const warnings = annotations.filter((t) => t.type === l.ut.WARNING)
+                                                if (contentStart > 0) skipEvents = skipEvents.map((t) => ({ ...t, start: t.start + contentStart, end: t.end + contentStart }))
+
+                                                g.manifest.annotations = warnings.length ? [...warnings, ...skipEvents] : skipEvents
+                                            }
                                             return g
                                         } catch (i) {
                                             if ((l.Ft.error('Failed to resolve:', i), i instanceof l.Z)) {
@@ -17089,7 +17147,6 @@
                                         if (this._isDeveloperConfigEnabled)
                                             try {
                                                 const warningIndex = fn_str.indexOf('Failed to load developer config:')
-                                                // The developer config import immediately precedes its native error handler.
                                                 const imports = [
                                                     ...(warningIndex < 0 ? '' : fn_str.slice(0, warningIndex)).matchAll(
                                                         /(?<![\w$])([A-Za-z_$][\w$]*)\s*\.\s*e\s*\(\s*(\d+)\s*\)\s*\.\s*then\s*\(\s*\1\s*\.\s*bind\s*\(\s*\1\s*,\s*(\d+)\s*\)\s*\)/g
